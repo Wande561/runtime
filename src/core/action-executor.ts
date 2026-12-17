@@ -58,6 +58,43 @@ function isFatalToolError(err: unknown): boolean {
   );
 }
 
+function waitForToolResult<T>(result: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(signal.reason);
+    };
+    result.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function waitBeforeToolRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 type PreflightEntry =
   | { kind: "immediate_error"; toolCall: ToolCallRequest; actionIndex: number; content: JsonValue }
   | {
@@ -545,6 +582,10 @@ async function invokeToolStep(
 
   let result: JsonValue;
   let isError = false;
+  const timeoutMs = entry.tool.timeoutMs ?? 0;
+  const timeoutController = new AbortController();
+  const timeoutError = new Error(`Tool timed out after ${timeoutMs}ms`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const hookCtx = { runId, turn: state.turn, identity, state };
 
   try {
@@ -567,16 +608,17 @@ async function invokeToolStep(
       }
     }
 
-    const timeoutMs = entry.tool.timeoutMs ?? 0;
-    const timeoutController = new AbortController();
-    const timer =
+    timer =
       timeoutMs > 0
-        ? setTimeout(() => timeoutController.abort(new Error("Tool timed out")), timeoutMs)
+        ? setTimeout(() => timeoutController.abort(timeoutError), timeoutMs)
         : undefined;
     const toolSignal =
       timeoutMs > 0
         ? AbortSignal.any([stepSignal, timeoutController.signal])
         : stepSignal;
+    // Let an active tool finish on steering, while still honoring cancellation
+    // and the overall timeout. A steer prevents any further attempts.
+    const completionSignal = AbortSignal.any([session.signal, timeoutController.signal]);
 
     const retry = entry.tool.retry;
     const maxAttempts = Math.max(1, retry?.maxAttempts ?? 1);
@@ -594,6 +636,7 @@ async function invokeToolStep(
         }));
       let lastError: unknown;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (toolSignal.aborted) throw toolSignal.reason;
         try {
           const execution = entry.tool.execute(structuredClone(entry.toolCall.arguments), {
             runId,
@@ -613,35 +656,10 @@ async function invokeToolStep(
             ...(session.askParent ? { askParent: session.askParent } : {}),
             registerTools: (tools) => session.registerTools(tools),
           });
-          if (timeoutMs > 0) {
-            let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-            const timeoutPromise = new Promise<never>((_, reject) => {
-              timeoutHandle = setTimeout(
-                () => reject(new Error(`Tool timed out after ${timeoutMs}ms`)),
-                timeoutMs,
-              );
-            });
-            try {
-              return await Promise.race([execution, timeoutPromise]);
-            } finally {
-              if (timeoutHandle) clearTimeout(timeoutHandle);
-            }
-          }
-          return await execution;
+          return await waitForToolResult(execution, completionSignal);
         } catch (err) {
           lastError = err;
-          const timedOut =
-            timeoutMs > 0 && err instanceof Error && /timed out after/.test(err.message);
-          if (timedOut) {
-            session.emit({
-              type: "tool.timed_out",
-              runId,
-              turn: state.turn,
-              callId: entry.toolCall.callId,
-              toolName: entry.toolCall.name,
-              timeoutMs,
-            });
-          }
+          if (toolSignal.aborted) throw toolSignal.reason;
           if (isFatalToolError(err) || err instanceof SteerInterruptSignal) throw err;
           if (attempt >= maxAttempts) throw err;
           const delay = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1));
@@ -656,7 +674,7 @@ async function invokeToolStep(
             reason: toErrorMessage(err),
           });
           if (delay > 0) {
-            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+            await waitBeforeToolRetry(delay, toolSignal);
           }
         }
       }
@@ -673,6 +691,7 @@ async function invokeToolStep(
       },
       runTool,
     );
+    if (timer) clearTimeout(timer);
 
     if (entry.tool.outputSchema) {
       const validation = validateJsonSchema(result, entry.tool.outputSchema);
@@ -692,8 +711,12 @@ async function invokeToolStep(
       result = await session.agent.hooks.afterTool(entry.toolCall, result, hookCtx);
     }
 
-    if (timer) clearTimeout(timer);
-    if (timeoutController.signal.aborted && !stepSignal.aborted) {
+  } catch (err) {
+    if (stepSignal.aborted) {
+      if (session.signal.aborted) assertNotAborted(session.signal);
+      throw new SteerInterruptSignal();
+    }
+    if (timeoutController.signal.aborted) {
       session.emit({
         type: "tool.timed_out",
         runId,
@@ -703,22 +726,19 @@ async function invokeToolStep(
         timeoutMs,
       });
       isError = true;
-      result = { error: `Tool timed out after ${timeoutMs}ms` };
+      result = { error: timeoutError.message };
+    } else {
+      if (isFatalToolError(err) || err instanceof SteerInterruptSignal) {
+        throw err;
+      }
+      isError = true;
+      result =
+        err instanceof ToolExecutionError && err.details
+          ? { error: err.message, ...err.details }
+          : { error: toErrorMessage(err) };
     }
-  } catch (err) {
-    if (isFatalToolError(err) || err instanceof SteerInterruptSignal) {
-      throw err;
-    }
-    if (stepSignal.aborted) {
-      if (session.signal.aborted) assertNotAborted(session.signal);
-      throw new SteerInterruptSignal();
-    }
-    isError = true;
-    result =
-      err instanceof ToolExecutionError && err.details
-        ? { error: err.message, ...err.details }
-        : { error: toErrorMessage(err) };
   } finally {
+    if (timer) clearTimeout(timer);
     span.end({ toolName: entry.toolCall.name, isError });
   }
 
