@@ -57,6 +57,60 @@ describe("v0.2 runtime features", () => {
     expect(model.calls[1]?.model).toBe("backup");
   });
 
+  it("falls back to the same model name on a different provider", async () => {
+    const events: RunEvent[] = [];
+    const model = createScriptedModelAdapter([
+      { error: new TerminalRunError("primary is down") },
+      { content: "backup answer" },
+    ]);
+    const result = await createAgentRuntime({ model }).run(
+      agent({
+        model: {
+          provider: "provider-a",
+          model: "shared",
+          fallbacks: [{ provider: "provider-b", model: "shared" }],
+        },
+      }),
+      { prompt: "go" },
+      { onEvent: (event) => events.push(event) },
+    );
+    expect(result.status).toBe("Completed");
+    expect(model.calls.map(({ provider, model }) => ({ provider, model }))).toEqual([
+      { provider: "provider-a", model: "shared" },
+      { provider: "provider-b", model: "shared" },
+    ]);
+    expect(events.filter((event) => event.type === "run.fallback")).toHaveLength(1);
+  });
+
+  it("skips repeated provider and model pairs in fallback configurations", async () => {
+    const model = createScriptedModelAdapter([
+      { error: new TerminalRunError("primary is down") },
+      { error: new TerminalRunError("first backup is down") },
+      { content: "second backup" },
+    ]);
+    const result = await createAgentRuntime({ model }).run(
+      agent({
+        model: {
+          provider: "provider-a",
+          model: "primary",
+          fallbacks: [
+            { provider: "provider-a", model: "primary" },
+            { provider: "provider-b", model: "backup" },
+            { provider: "provider-b", model: "backup" },
+            { provider: "provider-c", model: "backup" },
+          ],
+        },
+      }),
+      { prompt: "go" },
+    );
+    expect(result.status).toBe("Completed");
+    expect(model.calls.map(({ provider, model }) => ({ provider, model }))).toEqual([
+      { provider: "provider-a", model: "primary" },
+      { provider: "provider-b", model: "backup" },
+      { provider: "provider-c", model: "backup" },
+    ]);
+  });
+
   it("executes DSML tool calls emitted as assistant content", async () => {
     const zeroWidth = "\u200B";
     const bar = "\uFF5C";

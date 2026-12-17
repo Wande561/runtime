@@ -147,13 +147,13 @@ async function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function fallbackModels(agentModel: RunSession["agent"]["model"], fallbacks: readonly ModelFallback[] | undefined): ModelFallback[] {
-  const configured = fallbacks ?? agentModel.fallbacks ?? [];
-  const seen = new Set<string>([agentModel.model]);
+function fallbackModels(primary: ModelFallback, configured: readonly ModelFallback[]): ModelFallback[] {
+  const targetKey = (target: ModelFallback) => JSON.stringify([target.provider ?? null, target.model]);
+  const seen = new Set<string>([targetKey(primary)]);
   const out: ModelFallback[] = [];
   for (const fallback of configured) {
-    const key = `${fallback.provider ?? ""}:${fallback.model}`;
-    if (seen.has(fallback.model)) continue;
+    const key = targetKey(fallback);
+    if (seen.has(key)) continue;
     seen.add(key);
     out.push(fallback);
   }
@@ -177,7 +177,7 @@ async function generateWithRetry(
   const maxDelay = Math.max(baseDelay, retry?.maxDelayMs ?? 8_000);
   const models: Array<{ provider?: string; model: string }> = [
     { ...(request.provider !== undefined ? { provider: request.provider } : {}), model: request.model },
-    ...fallbackModels(session.agent.model, session.agent.fallbacks).map((fallback) => ({
+    ...fallbackModels(request, session.agent.fallbacks ?? session.agent.model.fallbacks ?? []).map((fallback) => ({
       ...(fallback.provider !== undefined ? { provider: fallback.provider } : {}),
       model: fallback.model,
     })),
